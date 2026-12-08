@@ -1,8 +1,10 @@
 import streamlit as st
 import pandas as pd
 import datetime
+import time
 from streamlit_gsheets import GSheetsConnection
 import plotly.express as px
+from gspread.exceptions import APIError
 
 # --- 1. UI・システム設定 ---
 st.set_page_config(
@@ -13,37 +15,68 @@ st.set_page_config(
 
 conn = st.connection("gsheets", type=GSheetsConnection)
 
-# APIレート制限対策: ttl=60 で60秒間キャッシュを保持し、重複フェッチを防止
-def fetch_data(worksheet, cols):
-    df = conn.read(worksheet=worksheet, usecols=list(range(cols)), ttl=60)
-    return df.dropna(how="all")
+# APIリトライ付き読み書きラッパー（429エラー耐性）
+def execute_with_retry(func, max_retries=3):
+    for attempt in range(max_retries):
+        try:
+            return func()
+        except APIError as e:
+            if "429" in str(e) and attempt < max_retries - 1:
+                time.sleep(2 ** (attempt + 1))  # 2秒, 4秒と待機してリトライ
+                continue
+            raise e
 
-def get_sources(): return fetch_data("sources", 2)
-def update_sources(df): conn.update(worksheet="sources", data=df)
+SHEET_SCHEMAS = {
+    "sources": 2,
+    "transactions": 7,
+    "events": 8,
+    "event_details": 3,
+    "config": 4,
+    "fixed_costs": 3,
+    "income_details": 3,
+}
 
-def get_transactions(): return fetch_data("transactions", 7)
-def update_transactions(df): conn.update(worksheet="transactions", data=df)
+# セッションステートにデータをロード（初回または強制リロード時のみAPIを叩く）
+def load_all_data(force=False):
+    if force or "db_loaded" not in st.session_state:
+        st.cache_data.clear()
+        for sheet, cols in SHEET_SCHEMAS.items():
+            df = execute_with_retry(
+                lambda s=sheet, c=cols: conn.read(worksheet=s, usecols=list(range(c)), ttl=0)
+            )
+            st.session_state[f"df_{sheet}"] = df.dropna(how="all")
+        st.session_state["db_loaded"] = True
+
+def save_sheet(sheet_name, df):
+    execute_with_retry(lambda: conn.update(worksheet=sheet_name, data=df))
+    st.session_state[f"df_{sheet_name}"] = df.copy()
+
+def get_sources(): return st.session_state["df_sources"].copy()
+def update_sources(df): save_sheet("sources", df)
+
+def get_transactions(): return st.session_state["df_transactions"].copy()
+def update_transactions(df): save_sheet("transactions", df)
 
 def get_events():
-    df = fetch_data("events", 8)
+    df = st.session_state["df_events"].copy()
     if not df.empty:
         df['is_included'] = df['is_included'].replace({'TRUE': True, 'FALSE': False, 'True': True, 'False': False}).fillna(False).astype(bool)
         df['is_completed'] = df['is_completed'].replace({'TRUE': True, 'FALSE': False, 'True': True, 'False': False}).fillna(False).astype(bool)
         df['対象年'] = pd.to_numeric(df['対象年'], errors='coerce').fillna(datetime.datetime.now().year)
     return df
-def update_events(df): conn.update(worksheet="events", data=df)
+def update_events(df): save_sheet("events", df)
 
-def get_event_details(): return fetch_data("event_details", 3)
-def update_event_details(df): conn.update(worksheet="event_details", data=df)
+def get_event_details(): return st.session_state["df_event_details"].copy()
+def update_event_details(df): save_sheet("event_details", df)
 
-def get_config(): return fetch_data("config", 4)
-def update_config(df): conn.update(worksheet="config", data=df)
+def get_config(): return st.session_state["df_config"].copy()
+def update_config(df): save_sheet("config", df)
 
-def get_fixed_costs(): return fetch_data("fixed_costs", 3)
-def update_fixed_costs(df): conn.update(worksheet="fixed_costs", data=df)
+def get_fixed_costs(): return st.session_state["df_fixed_costs"].copy()
+def update_fixed_costs(df): save_sheet("fixed_costs", df)
 
-def get_income_details(): return fetch_data("income_details", 3)
-def update_income_details(df): conn.update(worksheet="income_details", data=df)
+def get_income_details(): return st.session_state["df_income_details"].copy()
+def update_income_details(df): save_sheet("income_details", df)
 
 # --- 2. 数式パーサー ---
 def parse_math(expr):
@@ -192,14 +225,16 @@ def calculate_system_state(target_year):
     return state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det
 
 # --- 4. フロントエンド・レンダリング ---
-st.title('資産管理システム Ver.8.0 (収入予実連動・API最適化版)')
+st.title('資産管理システム Ver.8.1 (セッションキャッシュ高速版)')
 
 current_year_default = datetime.datetime.now().year
 target_year_ui = st.sidebar.number_input("📅 基準年（全体対象）", min_value=2020, max_value=2050, value=current_year_default, step=1)
 
-if st.sidebar.button("🔄 最新データを再取得"):
-    st.cache_data.clear()
+if st.sidebar.button("🔄 スプレッドシートから最新取得"):
+    load_all_data(force=True)
     st.rerun()
+else:
+    load_all_data(force=False)
 
 state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det = calculate_system_state(target_year_ui)
 
@@ -233,7 +268,6 @@ with tab1:
         st.info("登録されている財源がありません。")
 
     st.write("---")
-    # === 新規追加：当年予測収入に対する実績進捗セクション ===
     st.subheader(f"📈 収入予実進捗 ({target_year_ui}年)")
     inc_budget = state['planned_income_budget']
     inc_actual = state['planned_income_actual']
@@ -293,7 +327,6 @@ with tab2:
     source_options = ['外部'] + list(state['balances'].keys()) if state['balances'] else ['外部']
     expense_categories = ['食費', '学業', '移動費', 'スポーツ', '趣味・娯楽', '日用品', '交際費', '資金移動', 'その他']
     
-    # 予算案の「当年予測収入内訳」に登録済みの項目を収入要因の選択肢として取得
     planned_inc_names = []
     if not df_inc_det.empty:
         df_inc_det['対象年'] = pd.to_numeric(df_inc_det['対象年'], errors='coerce')
@@ -302,7 +335,6 @@ with tab2:
     
     event_options = [''] + df_ev[df_ev['対象年'] == target_year_ui]['イベントID'].tolist() if not df_ev.empty else ['']
     
-    # 出金先/入金先の選択に応じてカテゴリ（要因）の選択肢を動的に切り替えるためフォーム外で選択
     col_s1, col_s2 = st.columns(2)
     with col_s1:
         tx_src = st.selectbox('出金先', source_options, index=0, key='tx_src_sel')
@@ -338,10 +370,11 @@ with tab2:
                 new_row = [tx_date.strftime('%Y-%m-%d'), tx_src, tx_dest, parsed_amt, tx_memo, tx_cat, tx_event]
                 expected_cols = ['日付', '出金元', '入金先', '金額', 'メモ', 'カテゴリ', 'イベントID']
                 
-                if df_tx.empty: 
+                df_tx_raw = get_transactions()
+                if df_tx_raw.empty: 
                     df_tx_updated = pd.DataFrame(columns=expected_cols)
                 else:
-                    df_tx_updated = df_tx.copy()
+                    df_tx_updated = df_tx_raw.copy()
                     for col in expected_cols:
                         if col not in df_tx_updated.columns:
                             df_tx_updated[col] = ""
@@ -349,7 +382,6 @@ with tab2:
                     
                 df_tx_updated.loc[len(df_tx_updated)] = new_row
                 update_transactions(df_tx_updated)
-                st.cache_data.clear()
                 st.rerun()
 
     st.write('---')
@@ -395,7 +427,6 @@ with tab3:
                 df_conf = df_conf[df_conf['対象年'] != input_year] 
                 df_conf.loc[len(df_conf)] = [input_year, p_base, 0, p_target] 
                 update_config(df_conf)
-                st.cache_data.clear()
                 st.rerun()
             else: st.error("入力された数式が不正です。")
 
@@ -412,7 +443,6 @@ with tab3:
                 if df_inc_det.empty: df_inc_det = pd.DataFrame(columns=['対象年', '項目名', '金額'])
                 df_inc_det.loc[len(df_inc_det)] = [inc_year, inc_name, p_inc]
                 update_income_details(df_inc_det)
-                st.cache_data.clear()
                 st.rerun()
 
     st.write("---")
@@ -428,7 +458,6 @@ with tab3:
                 if df_fc.empty: df_fc = pd.DataFrame(columns=['対象年', '項目名', '予算額'])
                 df_fc.loc[len(df_fc)] = [fc_year, fc_name, p_fc]
                 update_fixed_costs(df_fc)
-                st.cache_data.clear()
                 st.rerun()
 
     st.write("---")
@@ -443,7 +472,6 @@ with tab3:
                 if df_ev.empty: df_ev = pd.DataFrame(columns=['イベントID', 'イベント名', '総予算', '実績額', 'is_included', 'is_completed', '作成日', '対象年'])
                 df_ev.loc[len(df_ev)] = [ev_id, ev_name, 0, 0, True, False, datetime.date.today().strftime('%Y-%m-%d'), ev_year]
                 update_events(df_ev)
-                st.cache_data.clear()
                 st.rerun()
 
     st.write("---")
@@ -462,7 +490,6 @@ with tab3:
                         if df_ev_details.empty: df_ev_details = pd.DataFrame(columns=['イベントID', '項目名', '予算額'])
                         df_ev_details.loc[len(df_ev_details)] = [ev_dict[sel_ev_name], det_name, p_det]
                         update_event_details(df_ev_details)
-                        st.cache_data.clear()
                         st.rerun()
         else: st.info(f"{target_year_ui}年のイベントがありません。先にイベントを登録してください。")
 
@@ -478,7 +505,6 @@ with tab3:
                 if fc_list and del_fc_name != "データなし":
                     df_fc = df_fc[~((df_fc['対象年'] == target_year_ui) & (df_fc['項目名'] == del_fc_name))]
                     update_fixed_costs(df_fc)
-                    st.cache_data.clear()
                     st.rerun()
 
         df_inc_target = df_inc_det[df_inc_det['対象年'] == target_year_ui] if not df_inc_det.empty else pd.DataFrame()
@@ -489,7 +515,6 @@ with tab3:
                 if inc_list and del_inc_name != "データなし":
                     df_inc_det = df_inc_det[~((df_inc_det['対象年'] == target_year_ui) & (df_inc_det['項目名'] == del_inc_name))]
                     update_income_details(df_inc_det)
-                    st.cache_data.clear()
                     st.rerun()
 
     with del_c2:
@@ -505,7 +530,6 @@ with tab3:
                     if not df_ev_details.empty:
                         df_ev_details = df_ev_details[df_ev_details['イベントID'] != target_id]
                         update_event_details(df_ev_details)
-                    st.cache_data.clear()
                     st.rerun()
 
     with del_c3:
@@ -519,7 +543,6 @@ with tab3:
                     if det_list and del_det_name != "データなし":
                         df_ev_details = df_ev_details[~((df_ev_details['イベントID'] == target_id_det) & (df_ev_details['項目名'] == del_det_name))]
                         update_event_details(df_ev_details)
-                        st.cache_data.clear()
                         st.rerun()
 
 # ==========================================
@@ -611,7 +634,6 @@ with tab5:
                 for idx, row in edited_ev.iterrows():
                     df_ev.loc[df_ev['イベントID'] == row['イベントID'], ['is_included', 'is_completed']] = [row['is_included'], row['is_completed']]
                 update_events(df_ev)
-                st.cache_data.clear()
                 st.success("状態を更新し、余剰プールへの差分マージ処理を発火しました。")
                 st.rerun()
         else: st.info(f"{target_year_ui}年に登録されているイベントはありません。")
