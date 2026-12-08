@@ -13,8 +13,9 @@ st.set_page_config(
 
 conn = st.connection("gsheets", type=GSheetsConnection)
 
+# APIレート制限対策: ttl=60 で60秒間キャッシュを保持し、重複フェッチを防止
 def fetch_data(worksheet, cols):
-    df = conn.read(worksheet=worksheet, usecols=list(range(cols)))
+    df = conn.read(worksheet=worksheet, usecols=list(range(cols)), ttl=60)
     return df.dropna(how="all")
 
 def get_sources(): return fetch_data("sources", 2)
@@ -59,18 +60,18 @@ def calculate_system_state(target_year):
     
     df_src = get_sources()
     df_tx = get_transactions()
-    df_tx['金額'] = pd.to_numeric(df_tx['金額'], errors='coerce').fillna(0)
-    
-    # 欠損列の補完
-    if 'イベントID' not in df_tx.columns:
-        df_tx['イベントID'] = ''
+    if not df_tx.empty:
+        df_tx['金額'] = pd.to_numeric(df_tx['金額'], errors='coerce').fillna(0)
+        if 'イベントID' not in df_tx.columns:
+            df_tx['イベントID'] = ''
+        else:
+            df_tx['イベントID'] = df_tx['イベントID'].fillna('')
+        df_tx['年'] = pd.to_datetime(df_tx['日付'], errors='coerce').dt.year
     else:
-        df_tx['イベントID'] = df_tx['イベントID'].fillna('')
-        
-    df_tx['年'] = pd.to_datetime(df_tx['日付'], errors='coerce').dt.year
+        df_tx = pd.DataFrame(columns=['日付', '出金元', '入金先', '金額', 'メモ', 'カテゴリ', 'イベントID', '年'])
     
     # 総資産計算
-    balances = {str(row['財源名']): int(row['初期残高']) for _, row in df_src.iterrows()}
+    balances = {str(row['財源名']): int(row['初期残高']) for _, row in df_src.iterrows()} if not df_src.empty else {}
     if not df_tx.empty:
         for _, row in df_tx.iterrows():
             src, dest, amt = str(row['出金元']), str(row['入金先']), int(row['金額'])
@@ -81,17 +82,22 @@ def calculate_system_state(target_year):
     
     # 設定値フェッチ
     df_conf = get_config()
-    df_conf['対象年'] = pd.to_numeric(df_conf['対象年'], errors='coerce')
-    conf_target = df_conf[df_conf['対象年'] == target_year]
-    base_saving = int(conf_target.iloc[0]['前年末貯蓄']) if not conf_target.empty else 0
-    target_saving = int(conf_target.iloc[0]['目標貯蓄']) if not conf_target.empty else 0
+    base_saving = target_saving = 0
+    if not df_conf.empty:
+        df_conf['対象年'] = pd.to_numeric(df_conf['対象年'], errors='coerce')
+        conf_target = df_conf[df_conf['対象年'] == target_year]
+        if not conf_target.empty:
+            base_saving = int(conf_target.iloc[0]['前年末貯蓄'])
+            target_saving = int(conf_target.iloc[0]['目標貯蓄'])
     
     df_inc_det = get_income_details()
     total_income = 0
+    df_inc_det_y = pd.DataFrame(columns=['対象年', '項目名', '金額'])
     if not df_inc_det.empty:
         df_inc_det['対象年'] = pd.to_numeric(df_inc_det['対象年'], errors='coerce')
         df_inc_det['金額'] = pd.to_numeric(df_inc_det['金額'], errors='coerce').fillna(0)
-        total_income = int(df_inc_det[df_inc_det['対象年'] == target_year]['金額'].sum())
+        df_inc_det_y = df_inc_det[df_inc_det['対象年'] == target_year].copy()
+        total_income = int(df_inc_det_y['金額'].sum())
         
     df_fc = get_fixed_costs()
     fc_total = 0
@@ -111,7 +117,7 @@ def calculate_system_state(target_year):
         else:
             df_ev['総予算'] = pd.to_numeric(df_ev['総予算'], errors='coerce').fillna(0)
             
-    df_ev_y = df_ev[df_ev['対象年'] == target_year] if not df_ev.empty else pd.DataFrame()
+    df_ev_y = df_ev[df_ev['対象年'] == target_year].copy() if not df_ev.empty else pd.DataFrame()
     ev_total = df_ev_y['総予算'].sum() if not df_ev_y.empty else 0
 
     # トランザクション集計
@@ -127,7 +133,32 @@ def calculate_system_state(target_year):
         for _, ev in completed_events.iterrows():
             completed_delta += (ev['総予算'] - ev['実績額'])
             
-    extra_income = df_inc_year[df_inc_year['カテゴリ'] == '臨時収入']['金額'].sum()
+    # 収入予実の集計（臨時収入 vs 計画内収入）
+    extra_income = int(df_inc_year[df_inc_year['カテゴリ'] == '臨時収入']['金額'].sum()) if not df_inc_year.empty else 0
+    planned_income_actual = int(df_inc_year[df_inc_year['カテゴリ'] != '臨時収入']['金額'].sum()) if not df_inc_year.empty else 0
+    
+    state['planned_income_budget'] = total_income
+    state['planned_income_actual'] = planned_income_actual
+    state['extra_income'] = extra_income
+
+    # 項目別の収入予実テーブル構築
+    inc_actual_by_cat = df_inc_year[df_inc_year['カテゴリ'] != '臨時収入'].groupby('カテゴリ')['金額'].sum().to_dict() if not df_inc_year.empty else {}
+    planned_items = df_inc_det_y.groupby('項目名')['金額'].sum().to_dict() if not df_inc_det_y.empty else {}
+    all_inc_keys = list(dict.fromkeys(list(planned_items.keys()) + list(inc_actual_by_cat.keys())))
+    
+    inc_progress_rows = []
+    for k in all_inc_keys:
+        b_amt = int(planned_items.get(k, 0))
+        a_amt = int(inc_actual_by_cat.get(k, 0))
+        rate = (a_amt / b_amt * 100) if b_amt > 0 else (100.0 if a_amt > 0 else 0.0)
+        inc_progress_rows.append({
+            '収入源（要因）': k,
+            '予測収入': b_amt,
+            '実績収入': a_amt,
+            '達成率': rate,
+            '残り見込み': b_amt - a_amt
+        })
+    state['income_progress_df'] = pd.DataFrame(inc_progress_rows)
 
     # 余剰プール計算
     budget_surplus = (base_saving + total_income) - target_saving - fc_total - ev_total
@@ -161,10 +192,14 @@ def calculate_system_state(target_year):
     return state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det
 
 # --- 4. フロントエンド・レンダリング ---
-st.title('資産管理システム Ver.7.4 (自動修復パッチ適用版)')
+st.title('資産管理システム Ver.8.0 (収入予実連動・API最適化版)')
 
 current_year_default = datetime.datetime.now().year
 target_year_ui = st.sidebar.number_input("📅 基準年（全体対象）", min_value=2020, max_value=2050, value=current_year_default, step=1)
+
+if st.sidebar.button("🔄 最新データを再取得"):
+    st.cache_data.clear()
+    st.rerun()
 
 state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det = calculate_system_state(target_year_ui)
 
@@ -179,7 +214,7 @@ with tab1:
     st.subheader("💰 現在のハードウェア（資産）状況")
     col1, col2, col3 = st.columns(3)
     col1.metric("総資産額（合算）", f"¥{state['total_assets']:,}")
-    col2.metric(f"余剰プール（予算+差分還元）", f"¥{int(state['surplus_pool']):,}", "固定・イベント控除後 ＋ 完了イベント浮き分")
+    col2.metric("余剰プール（予算+差分還元）", f"¥{int(state['surplus_pool']):,}", f"臨時収入加算済: +¥{state['extra_income']:,}")
     
     if target_year_ui == current_year_default:
         remaining = int(state['this_month_remaining'])
@@ -196,6 +231,34 @@ with tab1:
             cols[idx].metric(label=source_name, value=f"¥{balance:,}")
     else:
         st.info("登録されている財源がありません。")
+
+    st.write("---")
+    # === 新規追加：当年予測収入に対する実績進捗セクション ===
+    st.subheader(f"📈 収入予実進捗 ({target_year_ui}年)")
+    inc_budget = state['planned_income_budget']
+    inc_actual = state['planned_income_actual']
+    inc_rate = (inc_actual / inc_budget * 100) if inc_budget > 0 else 0.0
+    inc_diff = inc_budget - inc_actual
+
+    ic1, ic2, ic3, ic4 = st.columns(4)
+    ic1.metric("当年予測収入（計画）", f"¥{inc_budget:,}")
+    ic2.metric("計画内 収入実績", f"¥{inc_actual:,}", f"達成率: {inc_rate:.1f}%")
+    ic3.metric("予測に対する残り見込み", f"¥{inc_diff:,}")
+    ic4.metric("臨時収入（余剰直行枠）", f"¥{state['extra_income']:,}")
+
+    if inc_budget > 0:
+        st.progress(min(max(inc_actual / inc_budget, 0.0), 1.0))
+
+    df_inc_prog = state['income_progress_df']
+    if not df_inc_prog.empty:
+        df_inc_disp = df_inc_prog.copy()
+        df_inc_disp['予測収入'] = df_inc_disp['予測収入'].apply(lambda x: f"¥{x:,}")
+        df_inc_disp['実績収入'] = df_inc_disp['実績収入'].apply(lambda x: f"¥{x:,}")
+        df_inc_disp['達成率'] = df_inc_disp['達成率'].apply(lambda x: f"{x:.1f}%")
+        df_inc_disp['残り見込み'] = df_inc_disp['残り見込み'].apply(lambda x: f"¥{x:,}")
+        st.dataframe(df_inc_disp, use_container_width=True, hide_index=True)
+    else:
+        st.info("予測収入内訳または収入実績のデータがまだありません。")
 
     st.write("---")
     st.subheader(f'月別・目的別 支出分析 ({target_year_ui}年)')
@@ -228,20 +291,43 @@ with tab1:
 with tab2:
     st.header('📝 お金の出入りを記録')
     source_options = ['外部'] + list(state['balances'].keys()) if state['balances'] else ['外部']
-    category_options = ['食費', '学業', '移動費', 'スポーツ', '趣味・娯楽', '日用品', '交際費', '資金移動', '臨時収入', 'その他']
+    expense_categories = ['食費', '学業', '移動費', 'スポーツ', '趣味・娯楽', '日用品', '交際費', '資金移動', 'その他']
+    
+    # 予算案の「当年予測収入内訳」に登録済みの項目を収入要因の選択肢として取得
+    planned_inc_names = []
+    if not df_inc_det.empty:
+        df_inc_det['対象年'] = pd.to_numeric(df_inc_det['対象年'], errors='coerce')
+        planned_inc_names = df_inc_det[df_inc_det['対象年'] == target_year_ui]['項目名'].dropna().unique().tolist()
+    income_categories = list(dict.fromkeys(planned_inc_names + ['臨時収入', 'その他収入']))
+    
     event_options = [''] + df_ev[df_ev['対象年'] == target_year_ui]['イベントID'].tolist() if not df_ev.empty else ['']
+    
+    # 出金先/入金先の選択に応じてカテゴリ（要因）の選択肢を動的に切り替えるためフォーム外で選択
+    col_s1, col_s2 = st.columns(2)
+    with col_s1:
+        tx_src = st.selectbox('出金先', source_options, index=0, key='tx_src_sel')
+    with col_s2:
+        tx_dest = st.selectbox('入金先', source_options, index=0 if len(source_options) == 1 else 1, key='tx_dest_sel')
+        
+    is_income_tx = (tx_src == '外部' and tx_dest != '外部')
+    is_expense_tx = (tx_dest == '外部' and tx_src != '外部')
     
     with st.form(key='tx_form', clear_on_submit=True):
         col1, col2 = st.columns(2)
         with col1:
             tx_date = st.date_input('日付', datetime.date.today())
-            tx_src = st.selectbox('出金先', source_options, index=0)
-            tx_dest = st.selectbox('入金先', source_options, index=0 if len(source_options) == 1 else 1)
             tx_amt = st.text_input('金額（数式可 例: 3000*5）', value="0")
         with col2:
-            tx_cat = st.selectbox('カテゴリ', category_options)
-            tx_event = st.selectbox(f'紐付けイベント ({target_year_ui}年)', event_options)
-            tx_memo = st.text_input('メモ')
+            if is_income_tx:
+                tx_cat = st.selectbox('収入要因（予測収入項目 / 臨時収入）', income_categories)
+                tx_event = ''
+            elif is_expense_tx:
+                tx_cat = st.selectbox('支出カテゴリ', expense_categories)
+                tx_event = st.selectbox(f'紐付けイベント ({target_year_ui}年)', event_options)
+            else:
+                tx_cat = st.selectbox('カテゴリ', ['資金移動'])
+                tx_event = ''
+            tx_memo = st.text_input('メモ（詳細・勤務月など）')
             
         if st.form_submit_button('トランザクションを実行'):
             parsed_amt = parse_math(tx_amt)
@@ -252,7 +338,6 @@ with tab2:
                 new_row = [tx_date.strftime('%Y-%m-%d'), tx_src, tx_dest, parsed_amt, tx_memo, tx_cat, tx_event]
                 expected_cols = ['日付', '出金元', '入金先', '金額', 'メモ', 'カテゴリ', 'イベントID']
                 
-                # 古い列数のままのデータを読み込んでいた場合への対応（安全装置）
                 if df_tx.empty: 
                     df_tx_updated = pd.DataFrame(columns=expected_cols)
                 else:
@@ -270,7 +355,7 @@ with tab2:
     st.write('---')
     st.subheader('📜 取引履歴一覧（直近50件）')
     if not df_tx.empty:
-        df_display = df_tx.copy()
+        df_display = df_tx.drop(columns=['年'], errors='ignore').copy()
         
         def format_impact(row):
             try: amt = int(row['金額'])
@@ -503,11 +588,14 @@ with tab4:
     surplus_pool = available_total - fc_total - ev_total_all
     st.subheader(f"予算ベースの余剰プール: {surplus_pool:,}円")
 
+# ==========================================
+# タブ5：イベント状態制御
+# ==========================================
 with tab5:
     st.header("🎪 イベント状態制御 (予実管理)")
     st.caption("イベント完了時にチェックを入れると、計画予算と実際の支払額の差分（浮いたお金）が余剰プールへ還元されます。")
     if not df_ev.empty:
-        df_ev_year = df_ev[df_ev['対象年'] == target_year_ui]
+        df_ev_year = df_ev[df_ev['対象年'] == target_year_ui].copy()
         if not df_ev_year.empty:
             df_ev_year['実績額'] = df_ev_year['実績額'].astype(int)
             edited_ev = st.data_editor(
