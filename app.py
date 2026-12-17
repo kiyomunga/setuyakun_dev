@@ -29,7 +29,6 @@ def execute_with_retry(func, max_retries=4):
             st.error(f"Google Sheets APIエラー詳細: {err_msg}")
             raise e
 
-# events に「予定月」列を追加（既存シートは normalize_sheet で自動補完）
 SHEET_SCHEMAS = {
     "sources": ['財源名', '初期残高'],
     "transactions": ['日付', '出金元', '入金先', '金額', 'メモ', 'カテゴリ', 'イベントID'],
@@ -118,7 +117,6 @@ def load_all_data(force=False):
     if force or "db_loaded" not in st.session_state:
         st.cache_data.clear()
         for sheet, cols in SHEET_SCHEMAS.items():
-            # 既存シートが旧列数（eventsが8列など）でも読み込めるよう上限指定なしで読んでから正規化
             df = execute_with_retry(
                 lambda s=sheet: conn.read(worksheet=s, ttl=0)
             )
@@ -344,7 +342,7 @@ def build_balance_history(df_src, df_tx):
     return pd.DataFrame(records)
 
 # --- 4. フロントエンド・レンダリング ---
-st.title('資産管理システム Ver.8.5 (イベント時系列ソート対応版)')
+st.title('資産管理システム Ver.8.6 (年次移行アシスト対応版)')
 
 current_year_default = datetime.datetime.now().year
 target_year_ui = st.sidebar.number_input("📅 基準年（全体対象）", min_value=2020, max_value=2050, value=current_year_default, step=1)
@@ -357,7 +355,7 @@ else:
 
 state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det, df_src = calculate_system_state(target_year_ui)
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(['📊 ダッシュボード', '📝 記録＆履歴', '✍️ 予算案入力', '👁️ 予算案確認', '🎪 イベント制御'])
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(['📊 ダッシュボード', '📝 記録＆履歴', '✍️ 予算案入力', '👁️ 予算案確認', '🎪 イベント制御', '🔄 年次移行'])
 
 # ==========================================
 # タブ1：ダッシュボード
@@ -518,7 +516,6 @@ with tab2:
         planned_inc_names = df_inc_det[df_inc_det['対象年'] == target_year_ui]['項目名'].dropna().unique().tolist()
     income_categories = list(dict.fromkeys(planned_inc_names + ['臨時収入', 'その他収入']))
     
-    # df_ev はすでに予定月順でソート済み
     event_options = [''] + df_ev[df_ev['対象年'] == target_year_ui]['イベントID'].tolist() if not df_ev.empty else ['']
     
     col_s1, col_s2 = st.columns(2)
@@ -873,3 +870,139 @@ with tab5:
                     st.rerun()
         else: st.info(f"{target_year_ui}年に登録されているイベントはありません。")
     else: st.info("現在登録されているイベントはありません。")
+
+# ==========================================
+# タブ6：年次移行アシスト（投資口座の除外選択付き）
+# ==========================================
+with tab6:
+    st.header("🔄 年次移行アシスト（翌年セットアップ）")
+    st.caption("当年の実績（選択した財源の残高合計）と継続項目（固定費・収入内訳・未完了イベント）を、翌年の予算データへ安全に引き継ぎます。")
+
+    mc1, mc2 = st.columns(2)
+    with mc1:
+        from_year = st.number_input("移行元の年（今年）", min_value=2020, max_value=2050, value=target_year_ui, step=1, key="mig_from")
+    with mc2:
+        to_year = st.number_input("移行先の年（来年）", min_value=2021, max_value=2051, value=from_year + 1, step=1, key="mig_to")
+
+    st.write("---")
+    st.subheader(f"1. {from_year}年の着地サマリ（引き継ぎ元の財源選択）")
+    balances_dict = state.get('balances', {})
+    current_total_assets = int(state['total_assets'])
+
+    # SBI証券などの投資口座を初期状態で除外できるチェック式マルチセレクト
+    default_selected_sources = [
+        name for name in balances_dict.keys()
+        if "SBI" not in name.upper() and "証券" not in name and "NISA" not in name.upper()
+    ]
+    selected_sources_for_carry = st.multiselect(
+        f"{to_year}年の「前年末貯蓄」に含める財源",
+        options=list(balances_dict.keys()),
+        default=default_selected_sources
+    )
+    carry_over_assets = sum(int(balances_dict[name]) for name in selected_sources_for_carry)
+
+    sc1, sc2 = st.columns(2)
+    sc1.metric("総資産額（全財源合計）", f"¥{current_total_assets:,}")
+    sc2.metric("前年末貯蓄への引き継ぎ額（選択分のみ）", f"¥{carry_over_assets:,}")
+    st.caption("※SBI証券やNISAなどの投資口座は自動で初期除外されます（手動で付け外し可能）。")
+
+    existing_conf_to = df_conf[df_conf['対象年'] == to_year] if not df_conf.empty else pd.DataFrame()
+    if not existing_conf_to.empty:
+        st.warning(f"⚠️ すでに {to_year}年のベース設定（前年末貯蓄: ¥{int(existing_conf_to.iloc[0]['前年末貯蓄']):,} / 目標貯蓄: ¥{int(existing_conf_to.iloc[0]['目標貯蓄']):,}）が登録されています。実行するとベース設定は上書きされます。")
+
+    st.write("---")
+    st.subheader(f"2. {to_year}年の引き継ぎ内容を設定")
+    with st.form(key='migration_form'):
+        col_mb, col_mt = st.columns(2)
+        with col_mb:
+            mig_base_str = st.text_input(f"{to_year}年の前年末貯蓄（数式可）", value=str(carry_over_assets))
+        with col_mt:
+            mig_target_str = st.text_input(f"{to_year}年の目標貯蓄（数式可）", value="0")
+
+        st.markdown("**コピーする項目を選択**")
+        copy_fc = st.checkbox(f"固定費用（{from_year}年の登録分を {to_year}年へ複製）", value=True)
+        copy_inc = st.checkbox(f"当年予測収入内訳（{from_year}年の登録分を {to_year}年へ複製）", value=True)
+        copy_incomplete_ev = st.checkbox(f"未完了イベント（{from_year}年の未完了分を {to_year}年へ繰越コピー）", value=False)
+
+        submitted_mig = st.form_submit_button(f"🚀 {to_year}年の初期セットアップを実行")
+
+        if submitted_mig:
+            p_mig_base = parse_math(mig_base_str)
+            p_mig_target = parse_math(mig_target_str)
+
+            if p_mig_base is None or p_mig_target is None:
+                st.error("金額または数式が不正です。")
+            else:
+                updated_msgs = []
+
+                df_conf_new = df_conf[df_conf['対象年'] != to_year].copy()
+                df_conf_new = pd.concat([df_conf_new, pd.DataFrame([{
+                    '対象年': to_year,
+                    '前年末貯蓄': p_mig_base,
+                    '予測収入': 0,
+                    '目標貯蓄': p_mig_target
+                }])], ignore_index=True)
+                if update_config(df_conf_new):
+                    updated_msgs.append(f"ベース設定（前年末貯蓄: ¥{p_mig_base:,} / 目標貯蓄: ¥{p_mig_target:,}）")
+
+                if copy_fc and not df_fc.empty:
+                    src_fc = df_fc[df_fc['対象年'] == from_year].copy()
+                    existing_fc_names = set(df_fc[df_fc['対象年'] == to_year]['項目名'].tolist())
+                    src_fc = src_fc[~src_fc['項目名'].isin(existing_fc_names)]
+                    if not src_fc.empty:
+                        src_fc['対象年'] = to_year
+                        df_fc_new = pd.concat([df_fc, src_fc], ignore_index=True)
+                        if update_fixed_costs(df_fc_new):
+                            updated_msgs.append(f"固定費用 {len(src_fc)}件")
+
+                if copy_inc and not df_inc_det.empty:
+                    src_inc = df_inc_det[df_inc_det['対象年'] == from_year].copy()
+                    existing_inc_names = set(df_inc_det[df_inc_det['対象年'] == to_year]['項目名'].tolist())
+                    src_inc = src_inc[~src_inc['項目名'].isin(existing_inc_names)]
+                    if not src_inc.empty:
+                        src_inc['対象年'] = to_year
+                        df_inc_new = pd.concat([df_inc_det, src_inc], ignore_index=True)
+                        if update_income_details(df_inc_new):
+                            updated_msgs.append(f"予測収入内訳 {len(src_inc)}件")
+
+                if copy_incomplete_ev and not df_ev.empty:
+                    inc_evs = df_ev[(df_ev['対象年'] == from_year) & (df_ev['is_completed'] == False)].copy()
+                    if not inc_evs.empty:
+                        new_ev_rows = []
+                        new_det_rows = []
+                        existing_ev_ids = set(df_ev['イベントID'].tolist())
+                        for _, row in inc_evs.iterrows():
+                            old_id = str(row['イベントID'])
+                            new_id = f"{to_year}-{old_id}"
+                            if new_id in existing_ev_ids:
+                                continue
+                            new_ev_rows.append({
+                                'イベントID': new_id,
+                                'イベント名': row['イベント名'],
+                                '総予算': int(row['総予算']),
+                                '実績額': 0,
+                                'is_included': bool(row['is_included']),
+                                'is_completed': False,
+                                '作成日': datetime.date.today().strftime('%Y-%m-%d'),
+                                '対象年': to_year,
+                                '予定月': int(row['予定月'])
+                            })
+                            if not df_ev_details.empty:
+                                old_dets = df_ev_details[df_ev_details['イベントID'] == old_id].copy()
+                                if not old_dets.empty:
+                                    old_dets['イベントID'] = new_id
+                                    new_det_rows.append(old_dets)
+
+                        if new_ev_rows:
+                            df_ev_new = pd.concat([df_ev, pd.DataFrame(new_ev_rows)], ignore_index=True)
+                            if update_events(df_ev_new):
+                                updated_msgs.append(f"未完了イベント {len(new_ev_rows)}件")
+                            if new_det_rows:
+                                df_det_new = pd.concat([df_ev_details] + new_det_rows, ignore_index=True)
+                                update_event_details(df_det_new)
+
+                if updated_msgs:
+                    st.success(f"{to_year}年のセットアップ完了: " + "、".join(updated_msgs))
+                    st.info(f"サイドバーの「📅 基準年」を {to_year} に切り替えると確認できます。")
+                else:
+                    st.info("新規にコピーされた項目はありませんでした（すでに同名の項目が存在する可能性があります）。")
