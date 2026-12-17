@@ -29,10 +29,11 @@ def execute_with_retry(func, max_retries=4):
             st.error(f"Google Sheets APIエラー詳細: {err_msg}")
             raise e
 
+# events に「予定月」列を追加（既存シートは normalize_sheet で自動補完）
 SHEET_SCHEMAS = {
     "sources": ['財源名', '初期残高'],
     "transactions": ['日付', '出金元', '入金先', '金額', 'メモ', 'カテゴリ', 'イベントID'],
-    "events": ['イベントID', 'イベント名', '総予算', '実績額', 'is_included', 'is_completed', '作成日', '対象年'],
+    "events": ['イベントID', 'イベント名', '総予算', '実績額', 'is_included', 'is_completed', '作成日', '対象年', '予定月'],
     "event_details": ['イベントID', '項目名', '予算額'],
     "config": ['対象年', '前年末貯蓄', '予測収入', '目標貯蓄'],
     "fixed_costs": ['対象年', '項目名', '予算額'],
@@ -51,6 +52,15 @@ def get_gspread_worksheet(sheet_name):
         return None
     return None
 
+def sort_events_chronologically(df):
+    if df is None or df.empty:
+        return df
+    df_s = df.copy()
+    # 1〜12月を昇順、0（未定）や不正値は末尾（99）に配置
+    df_s['_sort_month'] = df_s['予定月'].apply(lambda m: int(m) if 1 <= int(m) <= 12 else 99)
+    df_s = df_s.sort_values(by=['対象年', '_sort_month', 'イベントID'], ascending=[True, True, True])
+    return df_s.drop(columns=['_sort_month']).reset_index(drop=True)
+
 def normalize_sheet(sheet_name, df):
     expected_cols = SHEET_SCHEMAS[sheet_name]
     if df is None or df.empty:
@@ -59,7 +69,7 @@ def normalize_sheet(sheet_name, df):
     df = df.dropna(how="all").copy()
     for col in expected_cols:
         if col not in df.columns:
-            df[col] = ""
+            df[col] = 0 if col == '予定月' else ""
     df = df[expected_cols].copy()
 
     if sheet_name == "sources":
@@ -82,6 +92,8 @@ def normalize_sheet(sheet_name, df):
         df['is_completed'] = df['is_completed'].replace({'TRUE': True, 'FALSE': False, 'True': True, 'False': False, '': False}).fillna(False).astype(bool)
         df['作成日'] = df['作成日'].fillna('').astype(str)
         df['対象年'] = pd.to_numeric(df['対象年'], errors='coerce').fillna(datetime.datetime.now().year).astype(int)
+        df['予定月'] = pd.to_numeric(df['予定月'], errors='coerce').fillna(0).astype(int)
+        df = sort_events_chronologically(df)
     elif sheet_name == "event_details":
         df['イベントID'] = df['イベントID'].fillna('').astype(str)
         df['項目名'] = df['項目名'].fillna('').astype(str)
@@ -106,8 +118,9 @@ def load_all_data(force=False):
     if force or "db_loaded" not in st.session_state:
         st.cache_data.clear()
         for sheet, cols in SHEET_SCHEMAS.items():
+            # 既存シートが旧列数（eventsが8列など）でも読み込めるよう上限指定なしで読んでから正規化
             df = execute_with_retry(
-                lambda s=sheet, c=len(cols): conn.read(worksheet=s, usecols=list(range(c)), ttl=0)
+                lambda s=sheet: conn.read(worksheet=s, ttl=0)
             )
             norm_df = normalize_sheet(sheet, df)
             st.session_state[f"df_{sheet}"] = norm_df
@@ -195,7 +208,6 @@ def calculate_system_state(target_year):
     else:
         df_tx['年'] = pd.Series(dtype='float64')
     
-    # 総資産計算
     balances = {str(row['財源名']): int(row['初期残高']) for _, row in df_src.iterrows()} if not df_src.empty else {}
     if not df_tx.empty:
         for _, row in df_tx.iterrows():
@@ -205,7 +217,6 @@ def calculate_system_state(target_year):
     state['total_assets'] = sum(balances.values()) if balances else 0
     state['balances'] = balances
     
-    # 設定値フェッチ
     df_conf = get_config()
     base_saving = target_saving = 0
     if not df_conf.empty:
@@ -224,23 +235,21 @@ def calculate_system_state(target_year):
     df_fc = get_fixed_costs()
     fc_total = int(df_fc[df_fc['対象年'] == target_year]['予算額'].sum()) if not df_fc.empty else 0
 
-    # イベント計算
     df_ev = get_events()
     df_ev_details = get_event_details()
     if not df_ev.empty:
         if not df_ev_details.empty:
             budget_map = df_ev_details.groupby('イベントID')['予算額'].sum().to_dict()
             df_ev['総予算'] = df_ev['イベントID'].map(budget_map).fillna(0).astype(int)
+        df_ev = sort_events_chronologically(df_ev)
             
     df_ev_y = df_ev[df_ev['対象年'] == target_year].copy() if not df_ev.empty else pd.DataFrame()
     ev_total = int(df_ev_y['総予算'].sum()) if not df_ev_y.empty else 0
 
-    # トランザクション集計
     df_exp_year = df_tx[(df_tx['入金先'] == '外部') & (df_tx['年'] == target_year)]
     df_inc_year = df_tx[(df_tx['出金元'] == '外部') & (df_tx['年'] == target_year)]
     event_actuals = df_exp_year.groupby('イベントID')['金額'].sum().to_dict() if not df_exp_year.empty else {}
     
-    # 差分マージ
     completed_delta = 0
     if not df_ev_y.empty:
         df_ev_y['実績額'] = df_ev_y['イベントID'].map(event_actuals).fillna(0).astype(int)
@@ -248,7 +257,6 @@ def calculate_system_state(target_year):
         for _, ev in completed_events.iterrows():
             completed_delta += (ev['総予算'] - ev['実績額'])
             
-    # 収入予実の集計
     extra_income = int(df_inc_year[df_inc_year['カテゴリ'] == '臨時収入']['金額'].sum()) if not df_inc_year.empty else 0
     planned_income_actual = int(df_inc_year[df_inc_year['カテゴリ'] != '臨時収入']['金額'].sum()) if not df_inc_year.empty else 0
     
@@ -274,12 +282,10 @@ def calculate_system_state(target_year):
         })
     state['income_progress_df'] = pd.DataFrame(inc_progress_rows)
 
-    # 余剰プール計算
     budget_surplus = (base_saving + total_income) - target_saving - fc_total - ev_total
     current_surplus = budget_surplus + completed_delta + extra_income
     state['surplus_pool'] = current_surplus
     
-    # 今月の利用可能額計算
     now = datetime.datetime.now()
     if target_year == now.year:
         df_exp_base_ytd = df_exp_year[df_exp_year['イベントID'] == '']
@@ -305,7 +311,6 @@ def calculate_system_state(target_year):
         
     return state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det, df_src
 
-# 財源別の残高推移 DataFrame を生成
 def build_balance_history(df_src, df_tx):
     if df_src.empty or df_tx.empty:
         return pd.DataFrame()
@@ -315,11 +320,9 @@ def build_balance_history(df_src, df_tx):
     if df_valid.empty:
         return pd.DataFrame()
 
-    src_names = df_src['財源名'].tolist()
     running = {str(row['財源名']): int(row['初期残高']) for _, row in df_src.iterrows()}
     records = []
 
-    # 開始点（最初の取引の前日）を初期残高として記録
     start_dt = df_valid['dt'].min() - pd.Timedelta(days=1)
     init_row = {'日付': start_dt}
     init_row.update(running)
@@ -341,7 +344,7 @@ def build_balance_history(df_src, df_tx):
     return pd.DataFrame(records)
 
 # --- 4. フロントエンド・レンダリング ---
-st.title('資産管理システム Ver.8.4 (ペース・残高推移可視化版)')
+st.title('資産管理システム Ver.8.5 (イベント時系列ソート対応版)')
 
 current_year_default = datetime.datetime.now().year
 target_year_ui = st.sidebar.number_input("📅 基準年（全体対象）", min_value=2020, max_value=2050, value=current_year_default, step=1)
@@ -384,7 +387,6 @@ with tab1:
         st.info("登録されている財源がありません。")
 
     st.write("---")
-    # === 新規追加（機能2）：日常支出のペースグラフ（理想ライン vs 実績ライン） ===
     st.subheader(f"⏱️ 日常支出ペース監視 ({target_year_ui}年：理想ライン vs 実績)")
     surplus_val = float(state['surplus_pool'])
     df_daily_exp = df_tx[(df_tx['入金先'] == '外部') & (df_tx['年'] == target_year_ui) & (df_tx['イベントID'] == '')].copy()
@@ -428,7 +430,6 @@ with tab1:
     st.plotly_chart(fig_pace, use_container_width=True)
 
     st.write("---")
-    # === 新規追加（機能3）：財源別の残高推移グラフ ===
     st.subheader("🏦 財源別の残高推移（キャッシュフロー）")
     df_bal_hist = build_balance_history(df_src, df_tx)
     if not df_bal_hist.empty:
@@ -505,7 +506,7 @@ with tab1:
             st.info('支出データがありません。')
 
 # ==========================================
-# タブ2：トランザクション記録＆履歴（1行追記＋編集・削除対応）
+# タブ2：トランザクション記録＆履歴
 # ==========================================
 with tab2:
     st.header('📝 お金の出入りを記録')
@@ -517,6 +518,7 @@ with tab2:
         planned_inc_names = df_inc_det[df_inc_det['対象年'] == target_year_ui]['項目名'].dropna().unique().tolist()
     income_categories = list(dict.fromkeys(planned_inc_names + ['臨時収入', 'その他収入']))
     
+    # df_ev はすでに予定月順でソート済み
     event_options = [''] + df_ev[df_ev['対象年'] == target_year_ui]['イベントID'].tolist() if not df_ev.empty else ['']
     
     col_s1, col_s2 = st.columns(2)
@@ -687,8 +689,9 @@ with tab3:
     st.write("---")
     st.subheader("イベント登録")
     with st.form(key='ev_reg_form', clear_on_submit=True):
-        ev_y, ev_i, ev_n = st.columns(3)
+        ev_y, ev_m, ev_i, ev_n = st.columns(4)
         with ev_y: ev_year = st.number_input("対象年", value=target_year_ui, step=1, key='evy')
+        with ev_m: ev_month = st.selectbox("予定月", options=[0] + list(range(1, 13)), format_func=lambda x: "未定" if x == 0 else f"{x}月", key='evm')
         with ev_i: ev_id = st.text_input("イベントID（例：2026-01）")
         with ev_n: ev_name = st.text_input("イベント名（例：夏合宿）")
         if st.form_submit_button("イベントを作成"):
@@ -696,7 +699,8 @@ with tab3:
                 df_ev = pd.concat([df_ev, pd.DataFrame([{
                     'イベントID': ev_id, 'イベント名': ev_name, '総予算': 0, '実績額': 0,
                     'is_included': True, 'is_completed': False,
-                    '作成日': datetime.date.today().strftime('%Y-%m-%d'), '対象年': ev_year
+                    '作成日': datetime.date.today().strftime('%Y-%m-%d'), '対象年': ev_year,
+                    '予定月': ev_month
                 }])], ignore_index=True)
                 if update_events(df_ev):
                     st.rerun()
@@ -705,16 +709,19 @@ with tab3:
     st.subheader("イベント詳細内訳")
     if not df_ev.empty:
         df_ev_target_input = df_ev[df_ev['対象年'] == target_year_ui]
-        ev_dict = dict(zip(df_ev_target_input['イベント名'], df_ev_target_input['イベントID'])) if not df_ev_target_input.empty else {}
+        ev_dict = dict(zip(
+            [f"[{int(r['予定月'])}月] {r['イベント名']}" if 1 <= int(r['予定月']) <= 12 else f"[未定] {r['イベント名']}" for _, r in df_ev_target_input.iterrows()],
+            df_ev_target_input['イベントID']
+        )) if not df_ev_target_input.empty else {}
         if ev_dict:
             with st.form(key='ev_det_form', clear_on_submit=True):
-                sel_ev_name = st.selectbox(f"イベントを選択 ({target_year_ui}年)", list(ev_dict.keys()))
+                sel_ev_label = st.selectbox(f"イベントを選択 ({target_year_ui}年)", list(ev_dict.keys()))
                 det_name = st.text_input("項目名（例：宿泊費）")
                 det_amt_str = st.text_input("予算額（数式可 例: 3000*5）", value="0")
                 if st.form_submit_button("内訳を追加"):
                     p_det = parse_math(det_amt_str)
                     if det_name and p_det is not None:
-                        df_ev_details = pd.concat([df_ev_details, pd.DataFrame([{'イベントID': ev_dict[sel_ev_name], '項目名': det_name, '予算額': p_det}])], ignore_index=True)
+                        df_ev_details = pd.concat([df_ev_details, pd.DataFrame([{'イベントID': ev_dict[sel_ev_label], '項目名': det_name, '予算額': p_det}])], ignore_index=True)
                         if update_event_details(df_ev_details):
                             st.rerun()
         else: st.info(f"{target_year_ui}年のイベントがありません。先にイベントを登録してください。")
@@ -772,7 +779,7 @@ with tab3:
                             st.rerun()
 
 # ==========================================
-# タブ4：予算案確認
+# タブ4：予算案確認（予定月・時系列自動ソート）
 # ==========================================
 with tab4:
     st.header("👁️ 予算案確認タブ")
@@ -816,18 +823,20 @@ with tab4:
     st.write("") 
     ev_total_all = 0
     if not df_ev.empty:
-        df_ev_y = df_ev[df_ev['対象年'] == target_year_budget]
+        df_ev_y = sort_events_chronologically(df_ev[df_ev['対象年'] == target_year_budget])
         ev_display_data = []
         for _, ev_row in df_ev_y.iterrows():
             eid, ename = ev_row['イベントID'], ev_row['イベント名']
+            m_val = int(ev_row['予定月'])
+            month_tag = f"[{m_val}月]" if 1 <= m_val <= 12 else "[未定]"
             det_df = df_ev_details[df_ev_details['イベントID'] == eid] if not df_ev_details.empty else pd.DataFrame()
             ev_sum = int(det_df['予算額'].sum()) if not det_df.empty else 0
             ev_total_all += ev_sum
-            ev_display_data.append((ename, ev_sum, det_df))
+            ev_display_data.append((month_tag, ename, ev_sum, det_df))
             
         st.markdown(f"**イベント: {ev_total_all:,}円**")
-        for ename, ev_sum, det_df in ev_display_data:
-            with st.expander(f"{ename}: {ev_sum:,}円"):
+        for month_tag, ename, ev_sum, det_df in ev_display_data:
+            with st.expander(f"{month_tag} {ename}: {ev_sum:,}円"):
                 with st.expander("内訳"):
                     if not det_df.empty:
                         for _, d_row in det_df.iterrows(): st.write(f"・{d_row['項目名']}: {int(d_row['予算額']):,}円")
@@ -837,28 +846,30 @@ with tab4:
     st.subheader(f"予算ベースの余剰プール: {surplus_pool:,}円")
 
 # ==========================================
-# タブ5：イベント状態制御
+# タブ5：イベント状態制御（予定月の直接編集・自動ソート対応）
 # ==========================================
 with tab5:
     st.header("🎪 イベント状態制御 (予実管理)")
-    st.caption("イベント完了時にチェックを入れると、計画予算と実際の支払額の差分（浮いたお金）が余剰プールへ還元されます。")
+    st.caption("「予定月」（1〜12、0は未定）を編集して保存すると時系列順に自動並び替えされます。イベント完了時にチェックを入れると差分が余剰プールへ還元されます。")
     if not df_ev.empty:
-        df_ev_year = df_ev[df_ev['対象年'] == target_year_ui].copy()
+        df_ev_year = sort_events_chronologically(df_ev[df_ev['対象年'] == target_year_ui].copy())
         if not df_ev_year.empty:
             edited_ev = st.data_editor(
                 df_ev_year,
                 column_config={
+                    "予定月": st.column_config.NumberColumn("予定月", min_value=0, max_value=12, step=1, format="%d月"),
                     "is_included": st.column_config.CheckboxColumn("シミュレーション(ON)"),
                     "is_completed": st.column_config.CheckboxColumn("イベント完了(差分還元)"),
                 },
                 disabled=["イベントID", "イベント名", "対象年", "総予算", "実績額", "作成日"],
                 use_container_width=True, hide_index=True
             )
-            if st.button("🔄 完了状態を保存して差分をマージ"):
+            if st.button("🔄 予定月・完了状態を保存して並び替え"):
                 for _, row in edited_ev.iterrows():
-                    df_ev.loc[df_ev['イベントID'] == row['イベントID'], ['is_included', 'is_completed']] = [row['is_included'], row['is_completed']]
+                    df_ev.loc[df_ev['イベントID'] == row['イベントID'], ['予定月', 'is_included', 'is_completed']] = [int(row['予定月']), row['is_included'], row['is_completed']]
+                df_ev = sort_events_chronologically(df_ev)
                 if update_events(df_ev):
-                    st.success("状態を更新し、余剰プールへの差分マージ処理を発火しました。")
+                    st.success("予定月・完了状態を更新し、時系列順に並び替えました。")
                     st.rerun()
         else: st.info(f"{target_year_ui}年に登録されているイベントはありません。")
     else: st.info("現在登録されているイベントはありません。")
