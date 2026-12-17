@@ -15,26 +15,93 @@ st.set_page_config(
 
 conn = st.connection("gsheets", type=GSheetsConnection)
 
-# APIリトライ付き読み書きラッパー（429エラー耐性）
-def execute_with_retry(func, max_retries=3):
+# APIリトライ付き読み書きラッパー（429/5xx耐性＋エラー詳細可視化）
+def execute_with_retry(func, max_retries=4):
     for attempt in range(max_retries):
         try:
             return func()
         except APIError as e:
-            if "429" in str(e) and attempt < max_retries - 1:
-                time.sleep(2 ** (attempt + 1))  # 2秒, 4秒と待機してリトライ
+            err_msg = str(e)
+            if ("429" in err_msg or "500" in err_msg or "503" in err_msg) and attempt < max_retries - 1:
+                time.sleep(3 * (2 ** attempt))  # 3秒, 6秒, 12秒と待機
                 continue
+            st.error(f"Google Sheets APIエラー詳細: {err_msg}")
             raise e
 
 SHEET_SCHEMAS = {
-    "sources": 2,
-    "transactions": 7,
-    "events": 8,
-    "event_details": 3,
-    "config": 4,
-    "fixed_costs": 3,
-    "income_details": 3,
+    "sources": ['財源名', '初期残高'],
+    "transactions": ['日付', '出金元', '入金先', '金額', 'メモ', 'カテゴリ', 'イベントID'],
+    "events": ['イベントID', 'イベント名', '総予算', '実績額', 'is_included', 'is_completed', '作成日', '対象年'],
+    "event_details": ['イベントID', '項目名', '予算額'],
+    "config": ['対象年', '前年末貯蓄', '予測収入', '目標貯蓄'],
+    "fixed_costs": ['対象年', '項目名', '予算額'],
+    "income_details": ['対象年', '項目名', '金額'],
 }
+
+# gspread の worksheet オブジェクトを取得（1行追記・楽観ロック用）
+def get_gspread_worksheet(sheet_name):
+    try:
+        client = getattr(conn, "_instance", None) or getattr(conn, "client", None)
+        if client is not None and hasattr(client, "_open_spreadsheet"):
+            ss = client._open_spreadsheet()
+            return ss.worksheet(sheet_name)
+        if client is not None and hasattr(client, "client") and hasattr(client, "spreadsheet"):
+            return client.spreadsheet.worksheet(sheet_name)
+    except Exception:
+        return None
+    return None
+
+# スキーマ自動正規化レイヤー（列欠損・型崩れ・NaNを吸収）
+def normalize_sheet(sheet_name, df):
+    expected_cols = SHEET_SCHEMAS[sheet_name]
+    if df is None or df.empty:
+        return pd.DataFrame(columns=expected_cols)
+
+    df = df.dropna(how="all").copy()
+    for col in expected_cols:
+        if col not in df.columns:
+            df[col] = ""
+    df = df[expected_cols].copy()
+
+    if sheet_name == "sources":
+        df['財源名'] = df['財源名'].fillna('').astype(str)
+        df['初期残高'] = pd.to_numeric(df['初期残高'], errors='coerce').fillna(0).astype(int)
+    elif sheet_name == "transactions":
+        df['日付'] = df['日付'].fillna('').astype(str)
+        df['出金元'] = df['出金元'].fillna('').astype(str)
+        df['入金先'] = df['入金先'].fillna('').astype(str)
+        df['金額'] = pd.to_numeric(df['金額'], errors='coerce').fillna(0).astype(int)
+        df['メモ'] = df['メモ'].fillna('').astype(str)
+        df['カテゴリ'] = df['カテゴリ'].fillna('').astype(str)
+        df['イベントID'] = df['イベントID'].fillna('').astype(str)
+    elif sheet_name == "events":
+        df['イベントID'] = df['イベントID'].fillna('').astype(str)
+        df['イベント名'] = df['イベント名'].fillna('').astype(str)
+        df['総予算'] = pd.to_numeric(df['総予算'], errors='coerce').fillna(0).astype(int)
+        df['実績額'] = pd.to_numeric(df['実績額'], errors='coerce').fillna(0).astype(int)
+        df['is_included'] = df['is_included'].replace({'TRUE': True, 'FALSE': False, 'True': True, 'False': False, '': False}).fillna(False).astype(bool)
+        df['is_completed'] = df['is_completed'].replace({'TRUE': True, 'FALSE': False, 'True': True, 'False': False, '': False}).fillna(False).astype(bool)
+        df['作成日'] = df['作成日'].fillna('').astype(str)
+        df['対象年'] = pd.to_numeric(df['対象年'], errors='coerce').fillna(datetime.datetime.now().year).astype(int)
+    elif sheet_name == "event_details":
+        df['イベントID'] = df['イベントID'].fillna('').astype(str)
+        df['項目名'] = df['項目名'].fillna('').astype(str)
+        df['予算額'] = pd.to_numeric(df['予算額'], errors='coerce').fillna(0).astype(int)
+    elif sheet_name == "config":
+        df['対象年'] = pd.to_numeric(df['対象年'], errors='coerce').fillna(datetime.datetime.now().year).astype(int)
+        df['前年末貯蓄'] = pd.to_numeric(df['前年末貯蓄'], errors='coerce').fillna(0).astype(int)
+        df['予測収入'] = pd.to_numeric(df['予測収入'], errors='coerce').fillna(0).astype(int)
+        df['目標貯蓄'] = pd.to_numeric(df['目標貯蓄'], errors='coerce').fillna(0).astype(int)
+    elif sheet_name == "fixed_costs":
+        df['対象年'] = pd.to_numeric(df['対象年'], errors='coerce').fillna(datetime.datetime.now().year).astype(int)
+        df['項目名'] = df['項目名'].fillna('').astype(str)
+        df['予算額'] = pd.to_numeric(df['予算額'], errors='coerce').fillna(0).astype(int)
+    elif sheet_name == "income_details":
+        df['対象年'] = pd.to_numeric(df['対象年'], errors='coerce').fillna(datetime.datetime.now().year).astype(int)
+        df['項目名'] = df['項目名'].fillna('').astype(str)
+        df['金額'] = pd.to_numeric(df['金額'], errors='coerce').fillna(0).astype(int)
+
+    return df.reset_index(drop=True)
 
 # セッションステートにデータをロード（初回または強制リロード時のみAPIを叩く）
 def load_all_data(force=False):
@@ -42,41 +109,77 @@ def load_all_data(force=False):
         st.cache_data.clear()
         for sheet, cols in SHEET_SCHEMAS.items():
             df = execute_with_retry(
-                lambda s=sheet, c=cols: conn.read(worksheet=s, usecols=list(range(c)), ttl=0)
+                lambda s=sheet, c=len(cols): conn.read(worksheet=s, usecols=list(range(c)), ttl=0)
             )
-            st.session_state[f"df_{sheet}"] = df.dropna(how="all")
+            norm_df = normalize_sheet(sheet, df)
+            st.session_state[f"df_{sheet}"] = norm_df
+            st.session_state[f"rowcount_{sheet}"] = len(norm_df)
         st.session_state["db_loaded"] = True
 
-def save_sheet(sheet_name, df):
-    execute_with_retry(lambda: conn.update(worksheet=sheet_name, data=df))
-    st.session_state[f"df_{sheet_name}"] = df.copy()
+# 楽観ロック付き保存（他端末での先行更新を検知したら上書きを阻止）
+def save_sheet(sheet_name, df, check_lock=True):
+    df_clean = normalize_sheet(sheet_name, df)
+    if check_lock:
+        ws = get_gspread_worksheet(sheet_name)
+        if ws is not None:
+            remote_vals = execute_with_retry(lambda: ws.col_values(1))
+            # 1行目はヘッダーなのでデータ行数は len - 1
+            remote_rows = max(len([v for v in remote_vals if str(v).strip() != ""]) - 1, 0)
+            local_rows = st.session_state.get(f"rowcount_{sheet_name}", remote_rows)
+            if remote_rows != local_rows:
+                st.warning(f"⚠️ 別の端末で `{sheet_name}` が更新されていたため、データ消失を防ぐため保存を中止しました。サイドバーの「🔄 スプレッドシートから最新取得」を押してやり直してください。")
+                return False
+
+    execute_with_retry(lambda: conn.update(worksheet=sheet_name, data=df_clean))
+    st.session_state[f"df_{sheet_name}"] = df_clean.copy()
+    st.session_state[f"rowcount_{sheet_name}"] = len(df_clean)
+    return True
+
+# 取引の1行追記（Append）
+def append_transaction_row(new_row_dict):
+    row_values = [
+        new_row_dict['日付'],
+        new_row_dict['出金元'],
+        new_row_dict['入金先'],
+        int(new_row_dict['金額']),
+        new_row_dict['メモ'],
+        new_row_dict['カテゴリ'],
+        new_row_dict['イベントID'],
+    ]
+    ws = get_gspread_worksheet("transactions")
+    if ws is not None:
+        execute_with_retry(lambda: ws.append_row(row_values, value_input_option="USER_ENTERED"))
+        df_local = st.session_state["df_transactions"].copy()
+        df_local = pd.concat([df_local, pd.DataFrame([new_row_dict])], ignore_index=True)
+        df_local = normalize_sheet("transactions", df_local)
+        st.session_state["df_transactions"] = df_local
+        st.session_state["rowcount_transactions"] = len(df_local)
+        return True
+    # フォールバック：wsが取得できない場合のみ全件更新
+    df_tx_raw = get_transactions()
+    df_tx_updated = pd.concat([df_tx_raw, pd.DataFrame([new_row_dict])], ignore_index=True)
+    return save_sheet("transactions", df_tx_updated, check_lock=False)
 
 def get_sources(): return st.session_state["df_sources"].copy()
-def update_sources(df): save_sheet("sources", df)
+def update_sources(df): return save_sheet("sources", df)
 
 def get_transactions(): return st.session_state["df_transactions"].copy()
-def update_transactions(df): save_sheet("transactions", df)
+def update_transactions(df): return save_sheet("transactions", df)
 
-def get_events():
-    df = st.session_state["df_events"].copy()
-    if not df.empty:
-        df['is_included'] = df['is_included'].replace({'TRUE': True, 'FALSE': False, 'True': True, 'False': False}).fillna(False).astype(bool)
-        df['is_completed'] = df['is_completed'].replace({'TRUE': True, 'FALSE': False, 'True': True, 'False': False}).fillna(False).astype(bool)
-        df['対象年'] = pd.to_numeric(df['対象年'], errors='coerce').fillna(datetime.datetime.now().year)
-    return df
-def update_events(df): save_sheet("events", df)
+def get_events(): return st.session_state["df_events"].copy()
+def update_events(df): return save_sheet("events", df)
 
 def get_event_details(): return st.session_state["df_event_details"].copy()
-def update_event_details(df): save_sheet("event_details", df)
+def update_event_details(df): return save_sheet("event_details", df)
 
 def get_config(): return st.session_state["df_config"].copy()
-def update_config(df): save_sheet("config", df)
+def update_config(df): return save_sheet("config", df)
 
 def get_fixed_costs(): return st.session_state["df_fixed_costs"].copy()
-def update_fixed_costs(df): save_sheet("fixed_costs", df)
+def update_fixed_costs(df): return save_sheet("fixed_costs", df)
 
 def get_income_details(): return st.session_state["df_income_details"].copy()
-def update_income_details(df): save_sheet("income_details", df)
+def update_income_details(df): return save_sheet("income_details", df)
 
 # --- 2. 数式パーサー ---
 def parse_math(expr):
@@ -94,14 +197,9 @@ def calculate_system_state(target_year):
     df_src = get_sources()
     df_tx = get_transactions()
     if not df_tx.empty:
-        df_tx['金額'] = pd.to_numeric(df_tx['金額'], errors='coerce').fillna(0)
-        if 'イベントID' not in df_tx.columns:
-            df_tx['イベントID'] = ''
-        else:
-            df_tx['イベントID'] = df_tx['イベントID'].fillna('')
         df_tx['年'] = pd.to_datetime(df_tx['日付'], errors='coerce').dt.year
     else:
-        df_tx = pd.DataFrame(columns=['日付', '出金元', '入金先', '金額', 'メモ', 'カテゴリ', 'イベントID', '年'])
+        df_tx['年'] = pd.Series(dtype='float64')
     
     # 総資産計算
     balances = {str(row['財源名']): int(row['初期残高']) for _, row in df_src.iterrows()} if not df_src.empty else {}
@@ -117,7 +215,6 @@ def calculate_system_state(target_year):
     df_conf = get_config()
     base_saving = target_saving = 0
     if not df_conf.empty:
-        df_conf['対象年'] = pd.to_numeric(df_conf['対象年'], errors='coerce')
         conf_target = df_conf[df_conf['対象年'] == target_year]
         if not conf_target.empty:
             base_saving = int(conf_target.iloc[0]['前年末貯蓄'])
@@ -125,43 +222,34 @@ def calculate_system_state(target_year):
     
     df_inc_det = get_income_details()
     total_income = 0
-    df_inc_det_y = pd.DataFrame(columns=['対象年', '項目名', '金額'])
+    df_inc_det_y = pd.DataFrame(columns=SHEET_SCHEMAS["income_details"])
     if not df_inc_det.empty:
-        df_inc_det['対象年'] = pd.to_numeric(df_inc_det['対象年'], errors='coerce')
-        df_inc_det['金額'] = pd.to_numeric(df_inc_det['金額'], errors='coerce').fillna(0)
         df_inc_det_y = df_inc_det[df_inc_det['対象年'] == target_year].copy()
         total_income = int(df_inc_det_y['金額'].sum())
         
     df_fc = get_fixed_costs()
-    fc_total = 0
-    if not df_fc.empty:
-        df_fc['対象年'] = pd.to_numeric(df_fc['対象年'], errors='coerce')
-        df_fc['予算額'] = pd.to_numeric(df_fc['予算額'], errors='coerce').fillna(0)
-        fc_total = int(df_fc[df_fc['対象年'] == target_year]['予算額'].sum())
+    fc_total = int(df_fc[df_fc['対象年'] == target_year]['予算額'].sum()) if not df_fc.empty else 0
 
     # イベント計算
     df_ev = get_events()
     df_ev_details = get_event_details()
     if not df_ev.empty:
         if not df_ev_details.empty:
-            df_ev_details['予算額'] = pd.to_numeric(df_ev_details['予算額'], errors='coerce').fillna(0)
             budget_map = df_ev_details.groupby('イベントID')['予算額'].sum().to_dict()
-            df_ev['総予算'] = df_ev['イベントID'].map(budget_map).fillna(0)
-        else:
-            df_ev['総予算'] = pd.to_numeric(df_ev['総予算'], errors='coerce').fillna(0)
+            df_ev['総予算'] = df_ev['イベントID'].map(budget_map).fillna(0).astype(int)
             
     df_ev_y = df_ev[df_ev['対象年'] == target_year].copy() if not df_ev.empty else pd.DataFrame()
-    ev_total = df_ev_y['総予算'].sum() if not df_ev_y.empty else 0
+    ev_total = int(df_ev_y['総予算'].sum()) if not df_ev_y.empty else 0
 
     # トランザクション集計
     df_exp_year = df_tx[(df_tx['入金先'] == '外部') & (df_tx['年'] == target_year)]
     df_inc_year = df_tx[(df_tx['出金元'] == '外部') & (df_tx['年'] == target_year)]
-    event_actuals = df_exp_year.groupby('イベントID')['金額'].sum().to_dict()
+    event_actuals = df_exp_year.groupby('イベントID')['金額'].sum().to_dict() if not df_exp_year.empty else {}
     
     # 差分マージ
     completed_delta = 0
     if not df_ev_y.empty:
-        df_ev_y['実績額'] = df_ev_y['イベントID'].map(event_actuals).fillna(0)
+        df_ev_y['実績額'] = df_ev_y['イベントID'].map(event_actuals).fillna(0).astype(int)
         completed_events = df_ev_y[df_ev_y['is_completed'] == True]
         for _, ev in completed_events.iterrows():
             completed_delta += (ev['総予算'] - ev['実績額'])
@@ -202,10 +290,10 @@ def calculate_system_state(target_year):
     now = datetime.datetime.now()
     if target_year == now.year:
         df_exp_base_ytd = df_exp_year[df_exp_year['イベントID'] == '']
-        spent_ytd = df_exp_base_ytd['金額'].sum()
+        spent_ytd = int(df_exp_base_ytd['金額'].sum()) if not df_exp_base_ytd.empty else 0
         
         current_month_str = now.strftime('%Y-%m')
-        spent_this_month = df_exp_base_ytd[df_exp_base_ytd['日付'].str.startswith(current_month_str)]['金額'].sum()
+        spent_this_month = int(df_exp_base_ytd[df_exp_base_ytd['日付'].str.startswith(current_month_str)]['金額'].sum()) if not df_exp_base_ytd.empty else 0
         spent_before_this_month = spent_ytd - spent_this_month
         
         budget_at_start_of_month = current_surplus - spent_before_this_month
@@ -225,7 +313,7 @@ def calculate_system_state(target_year):
     return state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det
 
 # --- 4. フロントエンド・レンダリング ---
-st.title('資産管理システム Ver.8.1 (セッションキャッシュ高速版)')
+st.title('資産管理システム Ver.8.3 (1行追記・楽観ロック対応版)')
 
 current_year_default = datetime.datetime.now().year
 target_year_ui = st.sidebar.number_input("📅 基準年（全体対象）", min_value=2020, max_value=2050, value=current_year_default, step=1)
@@ -299,28 +387,29 @@ with tab1:
     if not df_tx.empty:
         df_exp = df_tx[(df_tx['入金先'] == '外部') & (df_tx['年'] == target_year_ui)].copy()
         if not df_exp.empty:
-            df_exp['年月'] = pd.to_datetime(df_exp['日付']).dt.strftime('%Y-%m')
-            months = sorted(df_exp['年月'].unique(), reverse=True)
-            selected_month = st.selectbox('分析対象月', months)
-            df_month = df_exp[df_exp['年月'] == selected_month]
-            if not df_month.empty:
-                df_grouped = df_month.groupby('カテゴリ')['金額'].sum().reset_index()
-                fig = px.pie(df_grouped, values='金額', names='カテゴリ', hole=0.4, title=f'{selected_month} リソース配分比率', color_discrete_sequence=px.colors.qualitative.Pastel)
-                st.plotly_chart(fig, use_container_width=True)
-                
-                month_total = int(df_month['金額'].sum())
-                st.markdown(f"**{selected_month} 総出費: ¥{month_total:,}**")
-                
-                df_table = df_grouped.sort_values(by='金額', ascending=False).copy()
-                df_table['金額'] = df_table['金額'].apply(lambda x: f"¥{int(x):,}")
-                st.dataframe(df_table, use_container_width=True, hide_index=True)
+            df_exp['年月'] = pd.to_datetime(df_exp['日付'], errors='coerce').dt.strftime('%Y-%m')
+            months = sorted(df_exp['年月'].dropna().unique(), reverse=True)
+            if months:
+                selected_month = st.selectbox('分析対象月', months)
+                df_month = df_exp[df_exp['年月'] == selected_month]
+                if not df_month.empty:
+                    df_grouped = df_month.groupby('カテゴリ')['金額'].sum().reset_index()
+                    fig = px.pie(df_grouped, values='金額', names='カテゴリ', hole=0.4, title=f'{selected_month} リソース配分比率', color_discrete_sequence=px.colors.qualitative.Pastel)
+                    st.plotly_chart(fig, use_container_width=True)
+                    
+                    month_total = int(df_month['金額'].sum())
+                    st.markdown(f"**{selected_month} 総出費: ¥{month_total:,}**")
+                    
+                    df_table = df_grouped.sort_values(by='金額', ascending=False).copy()
+                    df_table['金額'] = df_table['金額'].apply(lambda x: f"¥{int(x):,}")
+                    st.dataframe(df_table, use_container_width=True, hide_index=True)
             else:
-                st.info('選択した月のデータがありません。')
+                st.info('有効な日付の支出データがありません。')
         else:
             st.info('支出データがありません。')
 
 # ==========================================
-# タブ2：トランザクション記録＆履歴 
+# タブ2：トランザクション記録＆履歴（1行追記＋編集・削除対応）
 # ==========================================
 with tab2:
     st.header('📝 お金の出入りを記録')
@@ -329,7 +418,6 @@ with tab2:
     
     planned_inc_names = []
     if not df_inc_det.empty:
-        df_inc_det['対象年'] = pd.to_numeric(df_inc_det['対象年'], errors='coerce')
         planned_inc_names = df_inc_det[df_inc_det['対象年'] == target_year_ui]['項目名'].dropna().unique().tolist()
     income_categories = list(dict.fromkeys(planned_inc_names + ['臨時収入', 'その他収入']))
     
@@ -367,31 +455,26 @@ with tab2:
             elif tx_src == '外部' and tx_dest == '外部': st.error('無効な取引です。')
             elif tx_src == tx_dest: st.error('同じ財源が選択されています。')
             else:
-                new_row = [tx_date.strftime('%Y-%m-%d'), tx_src, tx_dest, parsed_amt, tx_memo, tx_cat, tx_event]
-                expected_cols = ['日付', '出金元', '入金先', '金額', 'メモ', 'カテゴリ', 'イベントID']
-                
-                df_tx_raw = get_transactions()
-                if df_tx_raw.empty: 
-                    df_tx_updated = pd.DataFrame(columns=expected_cols)
-                else:
-                    df_tx_updated = df_tx_raw.copy()
-                    for col in expected_cols:
-                        if col not in df_tx_updated.columns:
-                            df_tx_updated[col] = ""
-                    df_tx_updated = df_tx_updated[expected_cols]
-                    
-                df_tx_updated.loc[len(df_tx_updated)] = new_row
-                update_transactions(df_tx_updated)
-                st.rerun()
+                new_row = {
+                    '日付': tx_date.strftime('%Y-%m-%d'),
+                    '出金元': tx_src,
+                    '入金先': tx_dest,
+                    '金額': parsed_amt,
+                    'メモ': tx_memo,
+                    'カテゴリ': tx_cat,
+                    'イベントID': tx_event,
+                }
+                if append_transaction_row(new_row):
+                    st.rerun()
 
     st.write('---')
     st.subheader('📜 取引履歴一覧（直近50件）')
     if not df_tx.empty:
         df_display = df_tx.drop(columns=['年'], errors='ignore').copy()
+        df_display.insert(0, '行ID', df_display.index)
         
         def format_impact(row):
-            try: amt = int(row['金額'])
-            except: amt = 0
+            amt = int(row['金額'])
             if row['出金元'] == '外部' and row['入金先'] != '外部': return f"+ ¥{amt:,}"
             elif row['入金先'] == '外部' and row['出金元'] != '外部': return f"- ¥{amt:,}"
             else: return f"± ¥{amt:,}"
@@ -407,7 +490,55 @@ with tab2:
         df_reversed = df_display.iloc[::-1].head(50)
         try: df_styled = df_reversed.style.map(color_impact, subset=['金額'])
         except AttributeError: df_styled = df_reversed.style.applymap(color_impact, subset=['金額'])
-        st.dataframe(df_styled, use_container_width=True)
+        st.dataframe(df_styled, use_container_width=True, hide_index=True)
+
+        with st.expander("🛠️ 誤入力の修正・削除（行IDを指定）"):
+            tx_ids = df_reversed['行ID'].tolist()
+            selected_id = st.selectbox("対象の行ID", tx_ids)
+            target_row = df_tx.loc[selected_id]
+
+            try:
+                default_date = pd.to_datetime(target_row['日付']).date()
+            except:
+                default_date = datetime.date.today()
+
+            all_cats = list(dict.fromkeys(expense_categories + income_categories + [str(target_row['カテゴリ'])]))
+            with st.form(key='edit_tx_form'):
+                ec1, ec2 = st.columns(2)
+                with ec1:
+                    e_date = st.date_input("日付", default_date)
+                    e_src = st.selectbox("出金元", source_options, index=source_options.index(target_row['出金元']) if target_row['出金元'] in source_options else 0)
+                    e_dest = st.selectbox("入金先", source_options, index=source_options.index(target_row['入金先']) if target_row['入金先'] in source_options else 0)
+                    e_amt = st.text_input("金額（数式可）", value=str(int(target_row['金額'])))
+                with ec2:
+                    e_cat = st.selectbox("カテゴリ / 要因", all_cats, index=all_cats.index(target_row['カテゴリ']) if target_row['カテゴリ'] in all_cats else 0)
+                    e_event_opts = list(dict.fromkeys(event_options + [str(target_row['イベントID'])]))
+                    e_event = st.selectbox("紐付けイベント", e_event_opts, index=e_event_opts.index(str(target_row['イベントID'])))
+                    e_memo = st.text_input("メモ", value=str(target_row['メモ']))
+
+                bc1, bc2 = st.columns(2)
+                save_clicked = bc1.form_submit_button("💾 修正を保存")
+                delete_clicked = bc2.form_submit_button("🗑️ この行を削除")
+
+                if save_clicked:
+                    parsed_e_amt = parse_math(e_amt)
+                    if parsed_e_amt is None or parsed_e_amt <= 0:
+                        st.error("金額または数式が不正です。")
+                    elif e_src == e_dest:
+                        st.error("同じ財源が選択されています。")
+                    else:
+                        df_tx_raw = get_transactions()
+                        df_tx_raw.loc[selected_id] = [e_date.strftime('%Y-%m-%d'), e_src, e_dest, parsed_e_amt, e_memo, e_cat, e_event]
+                        if update_transactions(df_tx_raw):
+                            st.success(f"行ID {selected_id} を修正しました。")
+                            st.rerun()
+
+                if delete_clicked:
+                    df_tx_raw = get_transactions()
+                    df_tx_raw = df_tx_raw.drop(index=selected_id).reset_index(drop=True)
+                    if update_transactions(df_tx_raw):
+                        st.success(f"行ID {selected_id} を削除しました。")
+                        st.rerun()
 
 # ==========================================
 # タブ3：予算案入力 
@@ -423,11 +554,10 @@ with tab3:
         if st.form_submit_button("ベース設定を保存"):
             p_base, p_target = parse_math(in_base), parse_math(in_target)
             if p_base is not None and p_target is not None:
-                if df_conf.empty: df_conf = pd.DataFrame(columns=['対象年', '前年末貯蓄', '予測収入', '目標貯蓄'])
                 df_conf = df_conf[df_conf['対象年'] != input_year] 
-                df_conf.loc[len(df_conf)] = [input_year, p_base, 0, p_target] 
-                update_config(df_conf)
-                st.rerun()
+                df_conf = pd.concat([df_conf, pd.DataFrame([{'対象年': input_year, '前年末貯蓄': p_base, '予測収入': 0, '目標貯蓄': p_target}])], ignore_index=True)
+                if update_config(df_conf):
+                    st.rerun()
             else: st.error("入力された数式が不正です。")
 
     st.write("---")
@@ -440,10 +570,9 @@ with tab3:
         if st.form_submit_button("収入内訳を登録"):
             p_inc = parse_math(inc_amt_str)
             if inc_name and p_inc is not None:
-                if df_inc_det.empty: df_inc_det = pd.DataFrame(columns=['対象年', '項目名', '金額'])
-                df_inc_det.loc[len(df_inc_det)] = [inc_year, inc_name, p_inc]
-                update_income_details(df_inc_det)
-                st.rerun()
+                df_inc_det = pd.concat([df_inc_det, pd.DataFrame([{'対象年': inc_year, '項目名': inc_name, '金額': p_inc}])], ignore_index=True)
+                if update_income_details(df_inc_det):
+                    st.rerun()
 
     st.write("---")
     st.subheader("固定費用")
@@ -455,10 +584,9 @@ with tab3:
         if st.form_submit_button("固定費用を登録"):
             p_fc = parse_math(fc_amt_str)
             if fc_name and p_fc is not None:
-                if df_fc.empty: df_fc = pd.DataFrame(columns=['対象年', '項目名', '予算額'])
-                df_fc.loc[len(df_fc)] = [fc_year, fc_name, p_fc]
-                update_fixed_costs(df_fc)
-                st.rerun()
+                df_fc = pd.concat([df_fc, pd.DataFrame([{'対象年': fc_year, '項目名': fc_name, '予算額': p_fc}])], ignore_index=True)
+                if update_fixed_costs(df_fc):
+                    st.rerun()
 
     st.write("---")
     st.subheader("イベント登録")
@@ -469,10 +597,13 @@ with tab3:
         with ev_n: ev_name = st.text_input("イベント名（例：夏合宿）")
         if st.form_submit_button("イベントを作成"):
             if ev_id and ev_name:
-                if df_ev.empty: df_ev = pd.DataFrame(columns=['イベントID', 'イベント名', '総予算', '実績額', 'is_included', 'is_completed', '作成日', '対象年'])
-                df_ev.loc[len(df_ev)] = [ev_id, ev_name, 0, 0, True, False, datetime.date.today().strftime('%Y-%m-%d'), ev_year]
-                update_events(df_ev)
-                st.rerun()
+                df_ev = pd.concat([df_ev, pd.DataFrame([{
+                    'イベントID': ev_id, 'イベント名': ev_name, '総予算': 0, '実績額': 0,
+                    'is_included': True, 'is_completed': False,
+                    '作成日': datetime.date.today().strftime('%Y-%m-%d'), '対象年': ev_year
+                }])], ignore_index=True)
+                if update_events(df_ev):
+                    st.rerun()
 
     st.write("---")
     st.subheader("イベント詳細内訳")
@@ -487,10 +618,9 @@ with tab3:
                 if st.form_submit_button("内訳を追加"):
                     p_det = parse_math(det_amt_str)
                     if det_name and p_det is not None:
-                        if df_ev_details.empty: df_ev_details = pd.DataFrame(columns=['イベントID', '項目名', '予算額'])
-                        df_ev_details.loc[len(df_ev_details)] = [ev_dict[sel_ev_name], det_name, p_det]
-                        update_event_details(df_ev_details)
-                        st.rerun()
+                        df_ev_details = pd.concat([df_ev_details, pd.DataFrame([{'イベントID': ev_dict[sel_ev_name], '項目名': det_name, '予算額': p_det}])], ignore_index=True)
+                        if update_event_details(df_ev_details):
+                            st.rerun()
         else: st.info(f"{target_year_ui}年のイベントがありません。先にイベントを登録してください。")
 
     st.write("---")
@@ -504,8 +634,8 @@ with tab3:
             if st.form_submit_button("削除"):
                 if fc_list and del_fc_name != "データなし":
                     df_fc = df_fc[~((df_fc['対象年'] == target_year_ui) & (df_fc['項目名'] == del_fc_name))]
-                    update_fixed_costs(df_fc)
-                    st.rerun()
+                    if update_fixed_costs(df_fc):
+                        st.rerun()
 
         df_inc_target = df_inc_det[df_inc_det['対象年'] == target_year_ui] if not df_inc_det.empty else pd.DataFrame()
         inc_list = df_inc_target['項目名'].tolist() if not df_inc_target.empty else []
@@ -514,8 +644,8 @@ with tab3:
             if st.form_submit_button("削除"):
                 if inc_list and del_inc_name != "データなし":
                     df_inc_det = df_inc_det[~((df_inc_det['対象年'] == target_year_ui) & (df_inc_det['項目名'] == del_inc_name))]
-                    update_income_details(df_inc_det)
-                    st.rerun()
+                    if update_income_details(df_inc_det):
+                        st.rerun()
 
     with del_c2:
         df_ev_target = df_ev[df_ev['対象年'] == target_year_ui] if not df_ev.empty else pd.DataFrame()
@@ -526,11 +656,11 @@ with tab3:
                 if ev_dict_del and del_ev_name != "データなし":
                     target_id = ev_dict_del[del_ev_name]
                     df_ev = df_ev[df_ev['イベントID'] != target_id]
-                    update_events(df_ev)
-                    if not df_ev_details.empty:
-                        df_ev_details = df_ev_details[df_ev_details['イベントID'] != target_id]
-                        update_event_details(df_ev_details)
-                    st.rerun()
+                    if update_events(df_ev):
+                        if not df_ev_details.empty:
+                            df_ev_details = df_ev_details[df_ev_details['イベントID'] != target_id]
+                            update_event_details(df_ev_details)
+                        st.rerun()
 
     with del_c3:
         if ev_dict_del:
@@ -542,8 +672,8 @@ with tab3:
                 if st.form_submit_button("削除"):
                     if det_list and del_det_name != "データなし":
                         df_ev_details = df_ev_details[~((df_ev_details['イベントID'] == target_id_det) & (df_ev_details['項目名'] == del_det_name))]
-                        update_event_details(df_ev_details)
-                        st.rerun()
+                        if update_event_details(df_ev_details):
+                            st.rerun()
 
 # ==========================================
 # タブ4：予算案確認
@@ -560,7 +690,6 @@ with tab4:
     income_total = 0
     df_inc_y = pd.DataFrame()
     if not df_inc_det.empty:
-        df_inc_det['対象年'] = pd.to_numeric(df_inc_det['対象年'], errors='coerce')
         df_inc_y = df_inc_det[df_inc_det['対象年'] == target_year_budget]
         income_total = int(df_inc_y['金額'].sum())
             
@@ -596,7 +725,7 @@ with tab4:
         for _, ev_row in df_ev_y.iterrows():
             eid, ename = ev_row['イベントID'], ev_row['イベント名']
             det_df = df_ev_details[df_ev_details['イベントID'] == eid] if not df_ev_details.empty else pd.DataFrame()
-            ev_sum = int(pd.to_numeric(det_df['予算額'], errors='coerce').fillna(0).sum()) if not det_df.empty else 0
+            ev_sum = int(det_df['予算額'].sum()) if not det_df.empty else 0
             ev_total_all += ev_sum
             ev_display_data.append((ename, ev_sum, det_df))
             
@@ -620,7 +749,6 @@ with tab5:
     if not df_ev.empty:
         df_ev_year = df_ev[df_ev['対象年'] == target_year_ui].copy()
         if not df_ev_year.empty:
-            df_ev_year['実績額'] = df_ev_year['実績額'].astype(int)
             edited_ev = st.data_editor(
                 df_ev_year,
                 column_config={
@@ -631,10 +759,10 @@ with tab5:
                 use_container_width=True, hide_index=True
             )
             if st.button("🔄 完了状態を保存して差分をマージ"):
-                for idx, row in edited_ev.iterrows():
+                for _, row in edited_ev.iterrows():
                     df_ev.loc[df_ev['イベントID'] == row['イベントID'], ['is_included', 'is_completed']] = [row['is_included'], row['is_completed']]
-                update_events(df_ev)
-                st.success("状態を更新し、余剰プールへの差分マージ処理を発火しました。")
-                st.rerun()
+                if update_events(df_ev):
+                    st.success("状態を更新し、余剰プールへの差分マージ処理を発火しました。")
+                    st.rerun()
         else: st.info(f"{target_year_ui}年に登録されているイベントはありません。")
     else: st.info("現在登録されているイベントはありません。")
