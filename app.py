@@ -4,6 +4,7 @@ import datetime
 import time
 from streamlit_gsheets import GSheetsConnection
 import plotly.express as px
+import plotly.graph_objects as go
 from gspread.exceptions import APIError
 
 # --- 1. UI・システム設定 ---
@@ -38,7 +39,6 @@ SHEET_SCHEMAS = {
     "income_details": ['対象年', '項目名', '金額'],
 }
 
-# gspread の worksheet オブジェクトを取得（1行追記・楽観ロック用）
 def get_gspread_worksheet(sheet_name):
     try:
         client = getattr(conn, "_instance", None) or getattr(conn, "client", None)
@@ -51,7 +51,6 @@ def get_gspread_worksheet(sheet_name):
         return None
     return None
 
-# スキーマ自動正規化レイヤー（列欠損・型崩れ・NaNを吸収）
 def normalize_sheet(sheet_name, df):
     expected_cols = SHEET_SCHEMAS[sheet_name]
     if df is None or df.empty:
@@ -103,7 +102,6 @@ def normalize_sheet(sheet_name, df):
 
     return df.reset_index(drop=True)
 
-# セッションステートにデータをロード（初回または強制リロード時のみAPIを叩く）
 def load_all_data(force=False):
     if force or "db_loaded" not in st.session_state:
         st.cache_data.clear()
@@ -116,14 +114,12 @@ def load_all_data(force=False):
             st.session_state[f"rowcount_{sheet}"] = len(norm_df)
         st.session_state["db_loaded"] = True
 
-# 楽観ロック付き保存（他端末での先行更新を検知したら上書きを阻止）
 def save_sheet(sheet_name, df, check_lock=True):
     df_clean = normalize_sheet(sheet_name, df)
     if check_lock:
         ws = get_gspread_worksheet(sheet_name)
         if ws is not None:
             remote_vals = execute_with_retry(lambda: ws.col_values(1))
-            # 1行目はヘッダーなのでデータ行数は len - 1
             remote_rows = max(len([v for v in remote_vals if str(v).strip() != ""]) - 1, 0)
             local_rows = st.session_state.get(f"rowcount_{sheet_name}", remote_rows)
             if remote_rows != local_rows:
@@ -135,7 +131,6 @@ def save_sheet(sheet_name, df, check_lock=True):
     st.session_state[f"rowcount_{sheet_name}"] = len(df_clean)
     return True
 
-# 取引の1行追記（Append）
 def append_transaction_row(new_row_dict):
     row_values = [
         new_row_dict['日付'],
@@ -155,7 +150,6 @@ def append_transaction_row(new_row_dict):
         st.session_state["df_transactions"] = df_local
         st.session_state["rowcount_transactions"] = len(df_local)
         return True
-    # フォールバック：wsが取得できない場合のみ全件更新
     df_tx_raw = get_transactions()
     df_tx_updated = pd.concat([df_tx_raw, pd.DataFrame([new_row_dict])], ignore_index=True)
     return save_sheet("transactions", df_tx_updated, check_lock=False)
@@ -254,7 +248,7 @@ def calculate_system_state(target_year):
         for _, ev in completed_events.iterrows():
             completed_delta += (ev['総予算'] - ev['実績額'])
             
-    # 収入予実の集計（臨時収入 vs 計画内収入）
+    # 収入予実の集計
     extra_income = int(df_inc_year[df_inc_year['カテゴリ'] == '臨時収入']['金額'].sum()) if not df_inc_year.empty else 0
     planned_income_actual = int(df_inc_year[df_inc_year['カテゴリ'] != '臨時収入']['金額'].sum()) if not df_inc_year.empty else 0
     
@@ -262,7 +256,6 @@ def calculate_system_state(target_year):
     state['planned_income_actual'] = planned_income_actual
     state['extra_income'] = extra_income
 
-    # 項目別の収入予実テーブル構築
     inc_actual_by_cat = df_inc_year[df_inc_year['カテゴリ'] != '臨時収入'].groupby('カテゴリ')['金額'].sum().to_dict() if not df_inc_year.empty else {}
     planned_items = df_inc_det_y.groupby('項目名')['金額'].sum().to_dict() if not df_inc_det_y.empty else {}
     all_inc_keys = list(dict.fromkeys(list(planned_items.keys()) + list(inc_actual_by_cat.keys())))
@@ -310,10 +303,45 @@ def calculate_system_state(target_year):
         state['this_month_spent'] = 0
         state['this_month_remaining'] = 0
         
-    return state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det
+    return state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det, df_src
+
+# 財源別の残高推移 DataFrame を生成
+def build_balance_history(df_src, df_tx):
+    if df_src.empty or df_tx.empty:
+        return pd.DataFrame()
+    df_valid = df_tx.copy()
+    df_valid['dt'] = pd.to_datetime(df_valid['日付'], errors='coerce')
+    df_valid = df_valid.dropna(subset=['dt']).sort_values('dt')
+    if df_valid.empty:
+        return pd.DataFrame()
+
+    src_names = df_src['財源名'].tolist()
+    running = {str(row['財源名']): int(row['初期残高']) for _, row in df_src.iterrows()}
+    records = []
+
+    # 開始点（最初の取引の前日）を初期残高として記録
+    start_dt = df_valid['dt'].min() - pd.Timedelta(days=1)
+    init_row = {'日付': start_dt}
+    init_row.update(running)
+    init_row['合計'] = sum(running.values())
+    records.append(init_row)
+
+    for dt_val, grp in df_valid.groupby('dt'):
+        for _, row in grp.iterrows():
+            src, dest, amt = str(row['出金元']), str(row['入金先']), int(row['金額'])
+            if src in running:
+                running[src] -= amt
+            if dest in running:
+                running[dest] += amt
+        rec = {'日付': dt_val}
+        rec.update(running)
+        rec['合計'] = sum(running.values())
+        records.append(rec)
+
+    return pd.DataFrame(records)
 
 # --- 4. フロントエンド・レンダリング ---
-st.title('資産管理システム Ver.8.3 (1行追記・楽観ロック対応版)')
+st.title('資産管理システム Ver.8.4 (ペース・残高推移可視化版)')
 
 current_year_default = datetime.datetime.now().year
 target_year_ui = st.sidebar.number_input("📅 基準年（全体対象）", min_value=2020, max_value=2050, value=current_year_default, step=1)
@@ -324,7 +352,7 @@ if st.sidebar.button("🔄 スプレッドシートから最新取得"):
 else:
     load_all_data(force=False)
 
-state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det = calculate_system_state(target_year_ui)
+state, df_tx, df_ev, df_conf, df_ev_details, df_fc, df_inc_det, df_src = calculate_system_state(target_year_ui)
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs(['📊 ダッシュボード', '📝 記録＆履歴', '✍️ 予算案入力', '👁️ 予算案確認', '🎪 イベント制御'])
 
@@ -354,6 +382,74 @@ with tab1:
             cols[idx].metric(label=source_name, value=f"¥{balance:,}")
     else:
         st.info("登録されている財源がありません。")
+
+    st.write("---")
+    # === 新規追加（機能2）：日常支出のペースグラフ（理想ライン vs 実績ライン） ===
+    st.subheader(f"⏱️ 日常支出ペース監視 ({target_year_ui}年：理想ライン vs 実績)")
+    surplus_val = float(state['surplus_pool'])
+    df_daily_exp = df_tx[(df_tx['入金先'] == '外部') & (df_tx['年'] == target_year_ui) & (df_tx['イベントID'] == '')].copy()
+    months_all = list(range(1, 13))
+    month_labels = [f"{m}月" for m in months_all]
+    ideal_cum = [surplus_val * (m / 12.0) for m in months_all]
+
+    if not df_daily_exp.empty:
+        df_daily_exp['月'] = pd.to_datetime(df_daily_exp['日付'], errors='coerce').dt.month
+        monthly_spent_map = df_daily_exp.groupby('月')['金額'].sum().to_dict()
+    else:
+        monthly_spent_map = {}
+
+    now_dt = datetime.datetime.now()
+    last_actual_month = now_dt.month if target_year_ui == now_dt.year else 12
+    actual_cum = []
+    running_exp = 0
+    for m in months_all:
+        if m <= last_actual_month:
+            running_exp += int(monthly_spent_map.get(m, 0))
+            actual_cum.append(running_exp)
+        else:
+            actual_cum.append(None)
+
+    fig_pace = go.Figure()
+    fig_pace.add_trace(go.Scatter(
+        x=month_labels, y=ideal_cum,
+        mode='lines+markers', name='理想ペース（均等消化）',
+        line=dict(color='#A0AEC0', dash='dash')
+    ))
+    fig_pace.add_trace(go.Scatter(
+        x=month_labels, y=actual_cum,
+        mode='lines+markers', name='累積日常支出（実績）',
+        line=dict(color='#FF4B4B', width=3)
+    ))
+    fig_pace.update_layout(
+        yaxis_title='累積金額（円）',
+        hovermode='x unified',
+        legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1)
+    )
+    st.plotly_chart(fig_pace, use_container_width=True)
+
+    st.write("---")
+    # === 新規追加（機能3）：財源別の残高推移グラフ ===
+    st.subheader("🏦 財源別の残高推移（キャッシュフロー）")
+    df_bal_hist = build_balance_history(df_src, df_tx)
+    if not df_bal_hist.empty:
+        bal_cols = [c for c in df_bal_hist.columns if c != '日付']
+        default_sel = ['合計'] + [c for c in bal_cols if c != '合計']
+        selected_bals = st.multiselect("表示する財源", options=bal_cols, default=default_sel)
+        if selected_bals:
+            fig_bal = px.line(
+                df_bal_hist, x='日付', y=selected_bals,
+                markers=False,
+                labels={'value': '残高（円）', 'variable': '財源'},
+            )
+            fig_bal.update_layout(
+                hovermode='x unified',
+                legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1)
+            )
+            st.plotly_chart(fig_bal, use_container_width=True)
+        else:
+            st.info("表示する財源を1つ以上選択してください。")
+    else:
+        st.info("残高推移を描画できる取引データがありません。")
 
     st.write("---")
     st.subheader(f"📈 収入予実進捗 ({target_year_ui}年)")
